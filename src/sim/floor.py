@@ -149,7 +149,9 @@ class FloorWalker:
                 self.plan = p
         if "갈림길" in text and "직진" in text:
             self.plan = "ahead"
-        if "비춰" in text and "좌우로" in text:  # 정면 근처: 오른쪽·왼쪽 번갈아
+        if "한 바퀴" in text:  # 제자리 한 바퀴, 30°씩 (비교용 baseline_vlfm.py만 씀)
+            self.sweep = list(range(30, 360, 30))
+        elif "비춰" in text and "좌우로" in text:  # 정면 근처: 오른쪽·왼쪽 번갈아
             self.sweep = [s * a for a in world.SWEEP[:2] for s in (-1, 1)]
         elif "비춰" in text and ("왼쪽으로" in text or "오른쪽으로" in text):
             self.sweep = [(1 if "왼쪽으로" in text else -1) * a for a in world.SWEEP]

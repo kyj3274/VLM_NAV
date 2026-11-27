@@ -29,7 +29,7 @@ SUCCESS_M = 4.0
 MIN_PATH = 8.0     # 시작과 목적지 사이 최소 길 거리
 
 
-def episode(kind, seed, mode="number", signs=0.0, show=False, trace=None):
+def episode(kind, seed, mode="number", signs=0.0, show=False, trace=None, policy=None):
     rng = random.Random(seed)
     fl = fw.make_floor(kind, mode, signs, rng)
     cors = fl["corridors"]
@@ -42,9 +42,12 @@ def episode(kind, seed, mode="number", signs=0.0, show=False, trace=None):
         if sp >= MIN_PATH:
             break
     w = fw.FloorWalker(fl, c["id"], x0, rng.choice([1, -1]), rng=random.Random(seed + 1000))
-    nav = nv.Navigator(world.SimRunner(random.Random(seed + 2000)), tgt["ko"], start_floor="4")
-    nav.quick_max = 0
-    nav.new_segment("1")
+    if policy:  # 비교용 다른 판단 (baseline_vlfm.py)
+        nav = policy(fl, w, tgt["ko"])
+    else:
+        nav = nv.Navigator(world.SimRunner(random.Random(seed + 2000)), tgt["ko"], start_floor="4")
+        nav.quick_max = 0
+        nav.new_segment("1")
     t = 0.0
     out = {"layout": kind, "seed": seed, "target": tgt["ko"], "success": False, "wrong_arrival": False, "end": "시간 초과", "says": 0}
     while t <= MAX_T:
