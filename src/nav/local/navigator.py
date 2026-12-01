@@ -42,6 +42,7 @@ import ocr_reader
 import perception
 import room_rules
 import scene_places
+import scene_siglip
 import vlm_client as vc
 
 DENSE = 8
@@ -51,6 +52,8 @@ DOOR_M = 2.1
 BLUR_TH = 30
 RECHECK_SIDE = 1280  # 애매해서 다시 보는 장은 긴 변 1280(보통 화질)으로 줄여 읽음. 대표 1장만 원래 크기 (1080 세션 1초 2.0초 → 줄이려고)
 EL_DOOR = 0.5  # Places365 elevator/door 확률이 이 이상이면 엘리베이터 문 장면 (세 영상: 진짜 12초 중 7초, 헛것 73초 중 3초. YOLOE는 헛것 38초)
+EL_SIGLIP = 0.04  # SigLIP 엘리베이터 차이가 이보다 크면 엘리베이터 문 장면 (SigLIP이 있으면 Places365 대신). 사진 176장에서 정함:
+# 헛것 0에서 가장 많이 찾는 값 (진짜 15장 중 5, Places365 0.5는 2장·헛것 1). 영상(2초 연속): 진짜 12초 중 5, 헛것 2 (Places365 4, 2)
 VOTE_SCORE, VOTE_NEAR, VOTE_NEAR_SCORE = 0.95, 10, 0.8  # situ 문패 다수결: 크고(NEAR_H) 점수 0.95 이상이거나, 이미 인정한 같은 층 번호와 10 이내(점수 0.8 이상)면 바로 인정. 아니면 최근 3걸음 중 2번
 TURN_REPEAT = 8  # situ: '뒤로 돌아 주세요'를 다시 말하기 전 최소 간격(초). 돌 시간을 주고, 그사이 문패로 돌았는지 판단
 QUIET_SAY = 10  # situ: 이 초 동안 새 안내가 없으면 "계속 직진"을 말함 (말하지 않는 VLM 추천 대신)
@@ -154,6 +157,7 @@ class Runner:
         os.chdir(cwd)
         self.ocr = ocr_reader.load_ocr("m", {})
         self.places = scene_places.load()  # 모델 파일이 없으면 None → 예전처럼 YOLOE 엘리베이터로 판단
+        self.siglip = scene_siglip.load()  # 못 불러오면 None → 엘리베이터 문은 Places365로 판단
         self.depth = depth.load()  # 없으면 None → 벽 쪽은 화면 위치, 거리는 문 높이로 (예전처럼)
         self.cache = {}
 
@@ -194,6 +198,10 @@ class Runner:
             t += time.perf_counter() - tb
             raw["place"] = top[:3]
             raw["place_groups"] = {k: round(v, 3) for k, v in groups.items()}
+        if self.siglip:  # 대표 장면 한 장이 엘리베이터 문 장면인지 (있으면 Places365 elevator/door 대신)
+            tb = time.perf_counter()
+            raw["siglip_elev"] = round(scene_siglip.elevator_margin(self.siglip, img), 4)
+            t += time.perf_counter() - tb
         dep = None
         if self.depth and use_depth:  # 대표 장면의 깊이 (situ에서만 씀): 복도 방향(벽 쪽 판단), 문패까지 거리, 정면 거리
             tb = time.perf_counter()
@@ -476,9 +484,11 @@ class Navigator:
         # VLM 호출 사건 판단
         if sec == 0 and (si == 0 or mode != "lean") and mode != "situ":  # lean: 하차 직후 층은 문패로 / situ: 시작·하차 모두 Places365·문패로
             vlm_why.append("경로 시작" if si == 0 else "엘리베이터에서 내린 직후")
-        # 엘리베이터 문 장면이 2초 연속이면. Places365가 있으면 그걸로, 없으면 큰 YOLOE 엘리베이터 후보로
+        # 엘리베이터 문 장면이 2초 연속이면. SigLIP이 있으면 그걸로, 없으면 Places365, 그것도 없으면 큰 YOLOE 엘리베이터 후보로
         # (YOLOE '엘리베이터'는 철문·창문·입간판도 잡아 헛것이 많음)
-        if obs["elev_door"] is not None:
+        if "siglip_elev" in obs["raw"]:
+            big_el = obs["raw"]["siglip_elev"] > EL_SIGLIP
+        elif obs["elev_door"] is not None:
             big_el = obs["elev_door"] >= EL_DOOR
         else:
             big_el = [d for d in s1["detections"] if d["name"] == "엘리베이터" and d["conf"] >= 0.3
