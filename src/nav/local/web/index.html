@@ -222,6 +222,10 @@ function show(r, clientSec) {
 // 보통 초도 문패를 다시 보느라 2초 넘게 걸릴 때가 있어 4초부터. 연달아 나오지 않게 20초에 한 번만
 const WAIT_SAY = [[4000, "주변 환경을 확인하고 있어요. 잠시만 기다려 주세요."], [10000, "조금만 더 기다려 주세요."]];
 const WAIT_GAP = 20000;
+// 연결 끊김 (12/6: 엘리베이터 안에서 18초 동안 요청이 서버에 안 감). 응답이 이보다 늦거나 보내기가 실패하면 한 번만 알리고, 다시 연결되면 조용히 이어서 안내
+const NET_TIMEOUT = 9000;
+const NET_SAY = "연결이 잠시 끊겼습니다. 엘리베이터 안이라면 내린 뒤 다시 안내합니다.";
+let netDown = false;
 let lastWait = -1e9;
 // 보낼 사진 고르기: 평소에는 가장 선명한 1장만. 서버가 지난 초에 "더 보여 줘"(more)라고 했으면 4장 모두
 let want = 1, lastRt = 0;
@@ -238,17 +242,25 @@ async function stepWith(canvases, pickMs) {
   const encMs = performance.now() - tEnc, bytes = blobs.reduce((a, b) => a + b.size, 0);
   const t0 = performance.now(), id = runId;
   const timers = WAIT_SAY.map(([ms, text]) => setTimeout(() => {
-    if (state !== "running" || id !== runId) return;
+    if (state !== "running" || id !== runId || netDown) return;
     const now = performance.now();
     if (ms === WAIT_SAY[0][0] && now - lastWait < WAIT_GAP) return;  // 첫 알림은 20초에 한 번
     if (speechSynthesis?.speaking) return;  // 다른 안내를 읽는 중이면 끊지 않음
     lastWait = now;
     $("say").textContent = text; log(text, "vlm"); speak(text);
   }, ms));
+  const ctl = new AbortController(), kill = setTimeout(() => ctl.abort(), NET_TIMEOUT);
   try {
-    const resp = await fetch("/api/step", {method: "POST", body: new Blob(blobs), headers: {
+    let resp;
+    try {
+    resp = await fetch("/api/step", {method: "POST", body: new Blob(blobs), signal: ctl.signal, headers: {
       "Content-Type": "application/octet-stream", "X-Pass": $("pass").value, "X-Frames": blobs.map(b => b.size).join(","),
       "X-Client": JSON.stringify({pick_ms: Math.round(pickMs || 0), enc_ms: Math.round(encMs), bytes, prev_rt_ms: Math.round(lastRt), sensor: sensorNow()})}});
+    } catch (e) {
+      if (!netDown && state === "running" && id === runId) { netDown = true; $("say").textContent = NET_SAY; log(NET_SAY, "vlm"); speak(NET_SAY); }
+      throw e;
+    } finally { clearTimeout(kill); }
+    if (netDown) { netDown = false; log("다시 연결됨", "vlm"); }
     const r = await resp.json();
     if (r.error) throw new Error(r.error);
     timers.forEach(clearTimeout);
@@ -263,7 +275,7 @@ try { $("pass").value = sessionStorage.getItem("navPass") || ""; } catch (e) {}
 $("pass").onchange = () => { try { sessionStorage.setItem("navPass", $("pass").value); } catch (e) {} };
 
 function finish(s) {
-  speechSynthesis?.cancel();
+  if (s !== "arrived") speechSynthesis?.cancel();  // 도착은 방금 넣은 도착 멘트를 끝까지 말함 (12/6: 바로 끊겨 안 들렸음)
   if (source === "file") video.pause();
   setState(s || "ready");
 }
@@ -388,6 +400,8 @@ async function fileLoop(id) {
 // 안내 중: "멈춰", "다시 시작", "엘리베이터에서 내렸어", "끝"
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 let vPhase = "room", vRoom = null, vRec = null, actx = null;
+const LISTEN_MS = 8000;  // 한 번 누르면 최대 이만큼 듣는다 (예전: 말이 처음 끊기는 순간 끝나서 너무 짧았음)
+const LISTEN_TRIES = 6;  // 휴대폰이 듣기를 스스로 끝내면 다시 켜는 횟수 한도 (바로 꺼지는 기기에서 무한 반복 방지)
 function speakThen(text) {  // 다 말하고 나서 끝남 (말하는 동안은 듣지 않으려고)
   $("say").textContent = text; log(text);
   return new Promise(res => {
@@ -443,25 +457,55 @@ const COMMANDS = [[/멈춰|멈추|정지|잠깐/, "pause"], [/다시\s*시작|�
 function listen() {
   if (!SR) { speakThen("이 브라우저는 음성 인식을 지원하지 않습니다. 안드로이드 크롬이나 아이폰 사파리에서 열어 주세요."); return; }
   if (vRec) { try { vRec.abort(); } catch (e) {} }
-  const rec = vRec = new SR(); rec.lang = "ko-KR"; rec.interimResults = true; rec.maxAlternatives = 5; rec.continuous = false;
-  let got = false, interim = [], errored = false;
+  // 휴대폰 브라우저는 말이 끊기거나 몇 초 지나면 스스로 듣기를 끝낸다(컴퓨터는 괜찮음, 12/6) → LISTEN_MS가 될 때까지 다시 켜서 이어 듣는다.
+  // 알아들을 말(호실·대답·명령)이 나오면 바로 멈춘다.
+  const deadline = performance.now() + LISTEN_MS;
+  let got = false, said = "", interim = [], finals = [], tries = 0;
+  const me = vRec = {rec: null, abort() { got = true; try { this.rec && this.rec.abort(); } catch (e) {} }};
+  const useful = alts => (state === "running" || state === "paused") ? alts.some(a => COMMANDS.some(([re]) => re.test(a)))
+    : alts.some(a => parseRoom(a) || (vPhase === "confirm" && (isYes(a) || isNo(a))));
+  const finish = alts => {
+    got = true; clearTimeout(timer); if (vRec === me) vRec = null;
+    try { me.rec && me.rec.stop(); } catch (e) {}
+    log("들은 말: " + alts.join(" | ")); onHeard(alts);
+  };
+  const start = () => {
+    const rec = me.rec = new SR(); rec.lang = "ko-KR"; rec.interimResults = true; rec.maxAlternatives = 5; rec.continuous = true;
+    let t0 = 0; tries++;
+    rec.onaudiostart = () => { t0 = performance.now(); log(`마이크 켜짐 (${tries}번째)`); };
+    rec.onresult = e => {
+      if (got) return;
+      const rs = [...e.results], r = rs[rs.length - 1];
+      const before = [said, ...rs.slice(0, -1).map(x => x[0].transcript)].join(" ");  // 앞에서 끊겨 들은 말 + 이번 말
+      const alts = [...r].map(a => (before + " " + a.transcript).trim()).filter(Boolean);
+      if (!r.isFinal) { if (alts.length) interim = alts; return; }
+      finals = alts; interim = [];
+      if (useful(alts)) finish(alts);  // 아직 알아들을 말이 없으면 계속 듣기
+    };
+    rec.onerror = e => {
+      if (e.error === "aborted" || e.error === "no-speech") return;
+      got = true; clearTimeout(timer); if (vRec === me) vRec = null;
+      log("음성 인식 오류: " + e.error, "vlm");
+      speakThen(e.error === "not-allowed" ? "마이크 권한이 필요합니다." : "음성 인식이 안 됩니다. 다시 눌러 주세요.");
+    };
+    rec.onend = () => {
+      log(`마이크 꺼짐 (${t0 ? ((performance.now() - t0) / 1000).toFixed(1) + "초 들음" : "소리를 받기 전"})`);
+      if (got) return;
+      const heard = finals.length ? finals : interim;
+      if (heard.length) said = heard[0];
+      finals = []; interim = [];
+      if (performance.now() < deadline - 500 && tries < LISTEN_TRIES) return start();  // 다시 켜서 이어 듣기
+      clearTimeout(timer); if (vRec === me) vRec = null;
+      if (said) { got = true; log("들은 말: " + said); return onHeard([said]); }
+      if (vPhase === "confirm") return askConfirm("대답을 못 들었습니다. ");
+      talkIdle(); speakThen("못 들었습니다. 말하기 버튼을 누르고 다시 말해 주세요.");
+    };
+    try { rec.start(); } catch (e) { got = true; talkIdle(); log("듣기 시작 실패: " + e.message, "vlm"); }
+  };
+  const timer = setTimeout(() => { try { me.rec && me.rec.stop(); } catch (e) {} }, LISTEN_MS + 300);
   talkLabel("listen", "듣는 중… 삑 소리 뒤에 말하세요");
-  rec.onaudiostart = () => beep();
-  rec.onresult = e => {
-    const r = e.results[e.results.length - 1], alts = [...r].map(a => a.transcript).filter(Boolean);
-    if (!r.isFinal) { if (alts.length) interim = alts; return; }
-    if (got) return;
-    got = true; log("들은 말: " + alts.join(" | ")); onHeard(alts);
-  };
-  rec.onerror = e => { errored = e.error !== "aborted" && e.error !== "no-speech"; if (errored) { log("음성 인식 오류: " + e.error, "vlm"); speakThen(e.error === "not-allowed" ? "마이크 권한이 필요합니다." : "음성 인식이 안 됩니다. 다시 눌러 주세요."); } };
-  rec.onend = () => {
-    if (vRec === rec) vRec = null;
-    if (got || errored) return;
-    if (interim.length) { got = true; log("들은 말 (중간): " + interim.join(" | ")); return onHeard(interim); }
-    if (vPhase === "confirm") return askConfirm("대답을 못 들었습니다. ");
-    talkIdle(); speakThen("못 들었습니다. 말하기 버튼을 누르고 다시 말해 주세요.");
-  };
-  try { rec.start(); } catch (e) { talkIdle(); log("듣기 시작 실패: " + e.message, "vlm"); }
+  beep();  // 삑을 먼저 울리고 끝난 뒤에 듣기 시작 (듣는 중에 삑을 내면 마이크가 꺼지는 것으로 의심, 12/6)
+  setTimeout(() => { if (vRec === me && !got) start(); }, 300);
 }
 async function askConfirm(prefix) {
   vPhase = "confirm"; talkLabel("confirm", `${vRoom}호가 맞으면 두 번 누르거나 "맞아요"`);
