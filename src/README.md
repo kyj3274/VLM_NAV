@@ -6,7 +6,7 @@
 src/
 ├── nav/            길안내 서비스 (Claude 버전, 실행 위치)
 │   ├── core/       공통 판단: 인식과 무관하며 두 버전이 같이 씁니다
-│   └── local/      로컬 버전 (YOLOE + PaddleOCR + Places365, 학교 서버 GPU)
+│   └── local/      로컬 버전 (YOLOE + PaddleOCR + Places365 + SigLIP, 학교 서버 GPU)
 ├── tools/          운영 도구
 ├── sim/            시뮬레이터 (인식은 완벽하다고 두고 판단·안내만 시험)
 └── eval/           평가 스크립트
@@ -18,7 +18,7 @@ src/
 인식 (갈아 끼움)                                   공통 판단 (core)                        안내
 ┌ Claude 버전: Claude Haiku 1회 (nav/)        ┐                                                    
 │   문패·층 표지·장소·엘리베이터·화살표        │ →  문패 읽기 → 복도 고정 그래프 → 확률 방향 → 안내 문장
-└ 로컬 버전: YOLOE + OCR + Places365 (local/) ┘     깊이(벽 쪽·거리)   뒤돌기 추정   도착 추정
+└ 로컬 버전: YOLOE + OCR + Places365 + SigLIP ┘     깊이(벽 쪽·거리)   뒤돌기 추정   도착 추정
 ```
 
 두 인식기 모두 "문패 번호, 화면 위치(상자), 거리"를 내놓으므로 그 뒤의 판단(`core/`)을 공유합니다. 문패 확정(믿음 점수)과 층·엘리베이터·계단 규칙은 인식기에 맞춰 각 버전에 있습니다.
@@ -65,7 +65,7 @@ src/
 | `web_mac.sh` | 학교 서버 웹 실행·종료, 포트 연결(8766), https 주소, 기록 조회. `bash src/nav/web_mac.sh local start`로도 부름 |
 | `web_server.py`, `web/index.html` | 서버 웹과 휴대폰 화면 (기다리는 동안 사진 고르기, 센서 기록) |
 | `navigator.py`, `nav_memory.py` | 로컬 규칙과 믿음 점수 (읽힌 횟수, 크고 또렷함, 문 옆, 가까운 번호) + `core` 판단 |
-| `perception.py`, `ocr_reader.py`, `room_rules.py`, `scene_places.py`, `vlm_client.py` | YOLOE, PaddleOCR(PP-OCRv5), 호실 판정, Places365, Ollama VLM (situ 모드에서는 VLM을 부르지 않음) |
+| `perception.py`, `ocr_reader.py`, `room_rules.py`, `scene_places.py`, `scene_siglip.py`, `vlm_client.py` | YOLOE, PaddleOCR(PP-OCRv5), 호실 판정, Places365(장소), SigLIP(엘리베이터 문, 글 벡터 `siglip_text.pt`), Ollama VLM (situ 모드에서는 VLM을 부르지 않음) |
 | `replay_sessions.py` | 시연 기록 사진을 지금 코드로 다시 실행 (`NAV_SESSIONS`로 기록 폴더 지정) |
 
 GPU가 있으면 CUDA, Mac에서는 MPS·CPU로 자동 선택합니다.
@@ -95,7 +95,7 @@ GPU가 있으면 CUDA, Mac에서는 MPS·CPU로 자동 선택합니다.
 | `data/video/checkpoints.json` | 판단 지점 17개 정답 |
 | `data/video/results/` | 실험 결과 |
 | `data/video/frames_8fps/` | 영상 프레임 (저장소 미포함) |
-| `local_models/` 또는 서버 `models/` | YOLOE, Places365, 깊이 모델 가중치 (저장소 미포함) |
+| `local_models/` 또는 서버 `models/` | YOLOE, Places365, 깊이 모델 가중치 (저장소 미포함, SigLIP은 Hugging Face 캐시) |
 | `outputs/` | Claude 캐시, 웹 기록 (저장소 미포함) |
 
 ## 버전 표시
