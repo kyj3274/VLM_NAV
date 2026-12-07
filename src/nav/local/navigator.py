@@ -619,9 +619,12 @@ class Navigator:
             elif st["floor"] is None:
                 st["floor"], assumed = floor, st["assume1"]
                 st["assume1"] = False
-                if assumed and floor != "1":
+                rode = st["elevator_said"] and floor == tf  # 엘리베이터를 타라고 한 뒤 목적지 층 문패: 1층 가정의 정정이 아니라 도착
+                if assumed and floor != "1" and not rode:
                     say.append(f"문패를 보니 1층이 아니라 {floor}층입니다.")
-                if floor == tf:
+                if rode:
+                    say.append(f"{tf}층에 도착했습니다. 지금 {rooms[0]}호 근처입니다.")
+                elif floor == tf:
                     say.append(f"{tf}층이 맞습니다. 지금 {rooms[0]}호 근처입니다."
                            + (" 엘리베이터를 탈 필요 없습니다. 복도를 따라 문패를 찾겠습니다." if st["el_ready"] is not None else ""))
                 else:
